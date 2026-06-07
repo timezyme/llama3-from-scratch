@@ -2,23 +2,22 @@
 
 From-scratch Llama 3 8B Instruct inference in C++17/CUDA. No ML framework dependencies at runtime. Built on the [CS265 MLSys starter project](https://github.com/qtwang/CS265-mlsys-project).
 
-The pipeline runs all 32 decoder layers: BPE tokenization, embedding lookup, RMSNorm, RoPE positional encoding, grouped-query attention, SwiGLU FFN, and output projection via a separate lm_head weight matrix. CUDA kernels handle matrix multiplication (double-buffered tiled GEMM), normalization, and activation functions. Building `bin/llm` requires `nvcc`; the M1 `bin/tests` target still builds CPU-only via the `matmul_cpu` fallback. A Python toolchain downloads and converts the model weights offline.
+The pipeline runs all 32 decoder layers: BPE tokenization, embedding lookup, RMSNorm, RoPE positional encoding, grouped-query attention, SwiGLU FFN, and output projection via a separate lm_head weight matrix. CUDA kernels handle matrix multiplication (double-buffered tiled GEMM), normalization, and activation functions. Building `bin/llm` requires `nvcc`; the `bin/tests` target still builds CPU-only via the `matmul_cpu` fallback. A Python toolchain downloads and converts the model weights offline.
 
-## Notes for graders
+## Highlights
 
-- **Required path uses FP32** (M1 grading tests via `bin/tests` 1..7, single-token inference). All 7 M1 tests pass on L4 (sm_89).
-- **Multi-token path uses BF16** for resident weights so all ~14.5 GB of Llama 3 8B can stay on L4's 24 GB VRAM. FP32 residency would need 32 GB. Per the discussion-board policy on BF16, please apply the relaxed-epsilon allowance to any internal M2-3 tests whose tolerances were written for FP32 reference values.
-- **Conclusive end-to-end test (`docs/assignment/llm_part2.md` §3.1 Step 6)**: `./bin/llm --max-tokens 8 "What is the capital of California?"` produces `"The capital of California is Sacramento."` (token-by-token argmax decode + EOT). Verified on L4 in this branch.
-- **Live demo:** `./scripts/demo-start.sh` brings up the L4, SSHes in, and drops into an interactive REPL (`./bin/llm --interactive --max-tokens 32`). Resident BF16 weights load once (~3 min); each subsequent prompt answers in ~3s. After the demo, `./scripts/demo-stop.sh` stops the VM.
-- **Extensions shipped**: KV cache + resident weights, and B>1 batched generation. Both ship with internal parity tests; see `tests/test_m2m3_kv_batch.cpp` (`batched_b2_distinct_parity`, etc.).
+- **Mixed precision by design.** The single-token path runs FP32 end to end. Multi-token decode keeps weights resident on the GPU in BF16 so all ~14.5 GB of Llama 3 8B fits in an L4's 24 GB VRAM; FP32 residency would need 32 GB.
+- **KV cache + batched generation.** Device-resident per-layer K/V buffers for autoregressive decode, plus B>1 batched generation. Both ship with parity tests (`tests/test_m2m3_kv_batch.cpp`).
+- **End-to-end correctness.** `./bin/llm --max-tokens 8 "What is the capital of California?"` produces `"The capital of California is Sacramento."` (token-by-token argmax decode + EOT), verified on an L4.
+- **Interactive demo.** `./scripts/demo-start.sh` brings up the L4, SSHes in, and drops into a REPL (`./bin/llm --interactive --max-tokens 32`). Resident BF16 weights load once (~3 min); each subsequent prompt answers in ~3s. `./scripts/demo-stop.sh` stops the VM.
 
 ## Quick start
 
 ```bash
 # Build (requires nvcc for bin/llm; bin/tests builds CPU-only)
 make                    # release build → bin/llm
-make tests              # M1 test binary → bin/tests
-make tests_m2m3         # M2-3 test binary → bin/tests_m2m3 (CUDA required)
+make tests              # core test binary → bin/tests
+make tests_m2m3         # kernel + inference test binary → bin/tests_m2m3 (CUDA required)
 
 # Run a test (requires model assets)
 ./bin/tests 1
@@ -39,8 +38,8 @@ make tests_m2m3         # M2-3 test binary → bin/tests_m2m3 (CUDA required)
 ```bash
 make                    # release build (-O2) → bin/llm
 make BUILD=debug        # debug build (-g -O0)
-make tests              # M1 test binary → bin/tests
-make tests_m2m3         # M2-3 test binary → bin/tests_m2m3 (CUDA required)
+make tests              # core test binary → bin/tests
+make tests_m2m3         # kernel + inference test binary → bin/tests_m2m3 (CUDA required)
 make run                # build and run bin/llm
 make clean              # remove build/ and bin/
 ```
@@ -51,8 +50,8 @@ CUDA verification runs on the configured GCP L4 VM through `tools/test_l4.sh`.
 The default lane is intentionally quick; the full lane is a final gate.
 
 ```bash
-./tools/test_l4.sh          # quick lane: M1 + fast M2-3
-./tools/test_l4.sh --unit   # M1 only
+./tools/test_l4.sh          # quick lane: core + fast kernel tests
+./tools/test_l4.sh --unit   # core tests only
 ./tools/test_l4.sh --perf   # KV-cache performance/audit
 ./tools/test_l4.sh --full   # final full regression gate
 ```
@@ -82,9 +81,9 @@ After capturing the custom image, future `provision_l4.sh` runs boot in ~60s wit
 
 ## Test results
 
-All 7 M1 tests and 38 M2-3 tests pass on a GCP L4 (g2-standard-4, sm_89). CLI inference produces correct tokens validated against PyTorch.
+All 7 core tests and 38 kernel/inference tests pass on a GCP L4 (g2-standard-4, sm_89). CLI inference produces correct tokens validated against PyTorch.
 
-### Milestone 1 (tokenizer, embeddings, matmul)
+### Core path (tokenizer, embeddings, matmul)
 
 | Test | Description | Result |
 |------|-------------|--------|
@@ -96,7 +95,7 @@ All 7 M1 tests and 38 M2-3 tests pass on a GCP L4 (g2-standard-4, sm_89). CLI in
 | `./bin/tests 6` | Matmul, seq_len=10 | PASSED |
 | `./bin/tests 7` | Matmul, seq_len=100 | PASSED |
 
-### Milestones 2-3 (CUDA kernels, full inference)
+### CUDA kernels and full inference
 
 38 tests covering RMSNorm, RoPE, attention (scale, causal mask, softmax, GQA), SwiGLU, residual add, BF16-weight matmul parity, B>1 batched parity, KV-cache bounds, single-layer forward pass, and full 32-layer inference. Run with:
 
@@ -105,9 +104,9 @@ All 7 M1 tests and 38 M2-3 tests pass on a GCP L4 (g2-standard-4, sm_89). CLI in
 ./bin/tests_m2m3 <name>   # run a specific test
 ```
 
-## Numerical validation against the grading reference
+## Numerical validation against PyTorch
 
-`reference.py` is the PyTorch forward pass the TAs use to grade this project (pulled from the upstream repo). `tools/verify_reference.py` runs both `reference.py` and the NumPy logic from `gen_m2m3_fixtures.py` on the real Llama-3 weights and compares per-operator outputs (RMSNorm, QKV, RoPE, attention, FFN, final hidden, logits, argmax). When they agree within tolerance, our CUDA kernels transitively match the grading reference.
+`reference.py` is a PyTorch implementation of the Llama 3 forward pass (from the upstream starter repo). `tools/verify_reference.py` runs both `reference.py` and the NumPy logic from `gen_m2m3_fixtures.py` on the real Llama-3 weights and compares per-operator outputs (RMSNorm, QKV, RoPE, attention, FFN, final hidden, logits, argmax). When they agree within tolerance, the CUDA kernels transitively match the PyTorch reference.
 
 ```bash
 python3 tools/verify_reference.py --prompt hello    # <BOS> Hello world         -> next token 0
@@ -121,7 +120,7 @@ Both prompts agree with `reference.py` to a per-op max abs diff < 1e-5 in layer 
 ```
 main.cpp                 # CLI entry point (single-token / multi-token / interactive / batched)
 config.h                 # Llama 3 8B architecture constants
-reference.py             # PyTorch grading reference (used by TAs)
+reference.py             # PyTorch reference forward pass
 include/
   prelude.h              # Common type aliases and STL imports
   tokenizer.h            # BPETokenizer interface
@@ -154,10 +153,10 @@ kernel/
   swiglu.cu              # SwiGLU activation (SiLU(gate) * up)
   residual.cu            # In-place residual addition
 tests/
-  test.cpp               # M1 test harness (7 tests, read-only)
-  test_api.h             # TestAPI interface (read-only)
+  test.cpp               # core test harness (7 tests)
+  test_api.h             # TestAPI interface
   test_api.cpp           # TestAPI implementation (tokenize, embed, matmul)
-  test_m2m3_main.cpp     # M2-3 test driver (dispatches by name)
+  test_m2m3_main.cpp     # kernel/inference test driver (dispatches by name)
   test_m2m3_helpers.h    # Shared helpers and registry type
   test_m2m3_helpers.cpp  # Tolerance comparisons and fixture I/O
   test_m2m3_matmul.cpp   # Phase 0: matmul/loader parity tests
@@ -173,10 +172,9 @@ tools/
   verify_reference.py    # Compare reference.py vs our NumPy logic on real weights
   token_show.py          # Token inspection utility
   provision_l4.sh        # GCP L4 VM provision (SPOT/STANDARD; uses custom image if available)
-  test_l4.sh             # Push source, build, run M1+M2-3 lane on L4
+  test_l4.sh             # Push source, build, run core + kernel test lanes on L4
   create_custom_image.sh # Snapshot warm L4 boot disk for fast (~60s) re-provision
 scripts/
   demo-start.sh          # Auto-detect zone, start L4, SSH into bin/llm --interactive --max-tokens N
   demo-stop.sh           # Auto-detect zone, stop the L4 VM
-  run_tests.sh           # Local test runner
 ```
